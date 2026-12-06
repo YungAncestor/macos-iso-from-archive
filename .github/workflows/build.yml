@@ -8,12 +8,12 @@ on:
         required: true
         type: string
       build:
-        description: "Specific build/version (e.g. 24B91, 25A5279m, 26.5.2). Empty = latest in channel."
+        description: "Specific build/version (e.g. 25A5279m, 24B91, 26.0B1, 26.5.2). Empty = latest in channel."
         required: false
         type: string
         default: ''
       channel:
-        description: "Apple channel: release (stable) | beta | seed."
+        description: "Channel: release (stable) | beta | seed."
         required: false
         type: choice
         default: 'release'
@@ -29,6 +29,11 @@ on:
         options:
           - 'iso'
           - 'dmg'
+      pkg_url:
+        description: "Optional: direct InstallAssistant.pkg URL (skips lookup; auto-validated)."
+        required: false
+        type: string
+        default: ''
 
 jobs:
   build:
@@ -44,33 +49,57 @@ jobs:
           echo "build=${{ inputs.build }}"
           echo "channel=${{ inputs.channel }}"
           echo "format=${{ inputs.format }}"
+          echo "pkg_url=${{ inputs.pkg_url }}"
 
-      - name: Preflight - check archive.org for the build (non-fatal)
+      - name: Validate direct pkg URL (if provided)
+        if: ${{ inputs.pkg_url != '' }}
         run: |
-          B="${{ inputs.build }}"
-          if [ -z "$B" ]; then echo "no specific build; will use Apple latest"; exit 0; fi
-          for suf in InstallAssistant; do
-            id="macOS-${B}-${suf}"
-            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 25 "https://archive.org/metadata/$id")
-            echo "archive.org $id -> HTTP $code"
-          done
-          echo "Apple catalog is tried first; archive.org is the fallback."
+          URL="${{ inputs.pkg_url }}"
+          echo "Checking: $URL"
+          # Range-fetch the first 64 KB; a real Apple pkg is a xar archive.
+          tmp=$(mktemp)
+          code=$(curl -sSL --connect-timeout 10 --max-time 60 -r 0-65535 \
+            -o "$tmp" -w "%{http_code}" "$URL" || echo "000")
+          if [ "$code" != "200" ] && [ "$code" != "206" ]; then
+            echo "::error::Direct pkg URL not reachable (HTTP $code): $URL"
+            exit 1
+          fi
+          magic=$(head -c4 "$tmp" | xxd -p 2>/dev/null || head -c4 "$tmp")
+          rm -f "$tmp"
+          if [ "$magic" != "78617221" ] && [ "$magic" != "xar!" ]; then
+            echo "::error::URL is not a valid Apple .pkg (xar) file: $URL"
+            exit 1
+          fi
+          echo "URL is valid (xar pkg). Version/build will be read from the built image."
 
       - name: Build image
         id: build
         run: |
           chmod +x ./mkmaciso-archive
-          ./mkmaciso-archive "${{ inputs.version }}" "${{ inputs.format }}" "" "${{ inputs.channel }}" "${{ inputs.build }}"
-          # surface the produced filename
+          ./mkmaciso-archive \
+            "${{ inputs.version }}" \
+            "${{ inputs.format }}" \
+            "" \
+            "${{ inputs.channel }}" \
+            "${{ inputs.build }}" \
+            "${{ inputs.pkg_url }}"
+          # The script names the output <version>_<build>.<ext>; pick it up.
           if [ "${{ inputs.format }}" == "iso" ]; then
-            echo "image_name=$(basename *.iso)" >> "$GITHUB_OUTPUT"
+            img=$(ls -1 *.iso 2>/dev/null | head -1)
           else
-            echo "image_name=$(basename *.dmg.img)" >> "$GITHUB_OUTPUT"
+            img=$(ls -1 *.dmg.img 2>/dev/null | head -1)
           fi
+          if [ -z "$img" ]; then
+            echo "No output image found" >&2
+            exit 1
+          fi
+          echo "image_name=$img" >> "$GITHUB_OUTPUT"
+          echo "Built: $img"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
+          name: ${{ steps.build.outputs.image_name }}
           path: ${{ steps.build.outputs.image_name }}
           compression-level: 0
           retention-days: 15

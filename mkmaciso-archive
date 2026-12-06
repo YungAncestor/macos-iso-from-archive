@@ -43,6 +43,11 @@ KERNEL_VERSION=$(uname -r | cut -d'.' -f1)
 # hard-coded get_installer_app_name (which has no Beta suffix).
 INSTALLER_APP_NAME=""
 
+# Detected build number (from SystemVersion ProductBuildVersion) for output naming.
+DETECTED_BUILD=""
+# Optional direct .pkg URL supplied by the user (6th positional arg / workflow input).
+PKG_URL="${6:-}"
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
@@ -215,30 +220,99 @@ EOF
     return 0
 }
 
-# ---- data source 2: archive.org fallback ----------------------------------
-# Echoes "FOUND|<osv>|<build>|<url>|<title>" or returns 1.
-# identifier scheme: macOS-<BUILD>-InstallAssistant (also -Recovery, etc.)
+# ---- data source 2: archive.org (install-assistant-<major>.x[.beta]) --------
+# Filenames are NOT uniform: some carry a build, some don't, e.g.
+#   release: InstallAssistant_26.5.2_<hash>.pkg          (no build)
+#            InstallAssistant_26.7(25G227)_<hash>.pkg    (with build)
+#   beta:    InstallAssistant_26.0B1(25A5279m)_<hash>.pkg
+# The filename is used ONLY to match the requested version/build. It is NOT
+# trusted as the authoritative version — the real version/build is read from
+# the built image's SystemVersion after conversion (see create_*_modern).
+# Echoes "FOUND|<ver>|<build>|<url>|<name>" or returns 1.
 resolve_archive_url() {
-    local specific="$1"
-    [ -z "$specific" ] && return 1
-    local id url meta title size
-    for suffix in InstallAssistant Recovery; do
-        id="macOS-${specific}-${suffix}"
-        url="$ARCHIVE_DL/$id/InstallAssistant.pkg"
-        # On Recovery items the pkg may be absent; only accept InstallAssistant.
-        [ "$suffix" = "Recovery" ] && continue
-        meta=$(curl -fsSL --connect-timeout 8 --max-time 25 "$ARCHIVE_BASE/$id" 2>/dev/null) || continue
+    local version_num="$1" specific="$2"
+    local major items item meta name url ver bld
+    major=$(echo "$version_num" | cut -d. -f1)
+    [ -z "$major" ] && return 1
+
+    # Search release item first, then beta (or beta first if channel=beta).
+    if [ "$CHANNEL" = "beta" ] || [ "$CHANNEL" = "seed" ]; then
+        items="install-assistant-${major}.x.beta install-assistant-${major}.x"
+    else
+        items="install-assistant-${major}.x install-assistant-${major}.x.beta"
+    fi
+
+    # Classify the query: contains "." -> version (e.g. 26.0.1, 26.0B1);
+    # else if it looks like a build (25A5279m, 24B91, 26A5353q) -> build.
+    local specific_is_build=0
+    case "$specific" in
+        *.*) specific_is_build=0 ;;                         # has a dot -> version
+        *[!0-9A-Za-z]*) specific_is_build=0 ;;              # odd chars -> version
+        [0-9]*[A-Za-z]*[0-9]*) specific_is_build=1 ;;       # digits+letter+digits -> build
+        *) specific_is_build=0 ;;
+    esac
+
+    # Collect matches within an item, then return the LAST (newest) one. This
+    # handles a version with several builds (e.g. 26.7 -> 25G220/224/227) by
+    # picking the newest, and never crosses into the beta item once the release
+    # item (or vice-versa) produced a match.
+    local m_ver="" m_bld="" m_url="" m_name=""
+
+    for item in $items; do
+        meta=$(curl -fsSL --connect-timeout 8 --max-time 30 "$ARCHIVE_BASE/$item" 2>/dev/null) || continue
         [ -z "$meta" ] && continue
-        title=$(echo "$meta" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p' | head -1)
-        # Confirm an InstallAssistant.pkg file actually exists in the item.
-        if echo "$meta" | grep -q '"name":"InstallAssistant.pkg"'; then
-            local osv
-            osv=$(echo "$title" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)
-            echo "FOUND|${osv}|${specific}|${url}|${title}"
-            return 0
-        fi
+        while IFS= read -r name; do
+            [ -z "$name" ] && continue
+            # Parse version + optional build from the filename (may be empty).
+            ver=$(echo "$name" | sed -nE 's/^InstallAssistant_([^_(]+).*/\1/p')
+            bld=$(echo "$name" | sed -nE 's/^InstallAssistant_[^(]+\(([^)]+)\)_.*/\1/p')
+            [ -z "$ver" ] && continue
+
+            if [ -n "$specific" ]; then
+                if [ "$specific_is_build" = "1" ]; then
+                    # Build query: only files that actually carry a build can match.
+                    [ -n "$bld" ] || continue
+                    [ "$(echo "$bld" | tr '[:upper:]' '[:lower:]')" = "$(echo "$specific" | tr '[:upper:]' '[:lower:]')" ] || continue
+                else
+                    # Version query: works with or without a build in the name.
+                    [ "$ver" = "$specific" ] || continue
+                fi
+            fi
+            # Keep the newest (last) match.
+            m_ver="$ver"; m_bld="$bld"
+            m_url="$ARCHIVE_DL/$item/$name"; m_name="$name"
+        done < <(echo "$meta" | grep -oE '"name":"[^"]+\.pkg"' | sed 's/"name":"//;s/"$//')
+
+        # Stop at the first item that produced any match.
+        [ -n "$m_url" ] && break
     done
+
+    if [ -n "$m_url" ]; then
+        echo "FOUND|${m_ver}|${m_bld}|${m_url}|${m_name}"
+        return 0
+    fi
     return 1
+}
+
+# Validate a user-supplied direct .pkg URL and detect its version/build.
+# Downloads only the first 64 KB (xar TOC holds version metadata) — fast.
+# Echoes "FOUND|<osv>|<build>|<url>" or returns 1.
+resolve_direct_url() {
+    local url="$1"
+    [ -z "$url" ] && return 1
+    local tmp="$WORK_DIR/probe.pkg"
+    # Range-fetch the header; a real Apple pkg is a xar archive ("xar!" magic).
+    if ! curl -fsSL --connect-timeout 8 --max-time 40 -r 0-65535 "$url" -o "$tmp" 2>/dev/null; then
+        log_error "Direct URL not reachable: $url"
+        return 1
+    fi
+    if [ "$(head -c4 "$tmp")" != "xar!" ]; then
+        log_error "Direct URL is not a valid Apple .pkg (xar) file: $url"
+        return 1
+    fi
+    # Version/build are not reliably in the TOC; defer to post-install detection.
+    echo "FOUND|||${url}"
+    return 0
 }
 
 # ---- install pkg -> /Applications -----------------------------------------
@@ -299,10 +373,24 @@ install_pkg() {
     return 1
 }
 
-# Resolve + download + install. Tries Apple first, then archive.org.
+# Resolve + download + install. Priority: direct URL -> Apple -> archive.org.
 fetch_installer() {
     local version_num="$1" channel="$2" specific="$3"
-    local resolved="" result osv bld url title try_channel candidates tc
+    local resolved="" osv bld url title try_channel candidates tc
+
+    # 0) User-supplied direct .pkg URL (highest priority).
+    if [ -n "$PKG_URL" ]; then
+        log_info "Using user-supplied InstallAssistant.pkg URL"
+        if resolved=$(resolve_direct_url "$PKG_URL"); then
+            url=$(echo "$resolved" | cut -d'|' -f4)
+            log_info "Downloading from direct URL (resumable)..."
+            curl --retry 5 --retry-delay 5 -C - --max-time 7200 --connect-timeout 15 \
+                --progress-bar -L "$url" -o "$WORK_DIR/InstallAssistant.pkg"
+            install_pkg "$WORK_DIR/InstallAssistant.pkg" "$version_num"
+            return $?
+        fi
+        log_warn "Direct URL invalid; falling back to catalog/archive lookup"
+    fi
 
     # 1) Apple catalogs
     if [ -n "$specific" ]; then
@@ -334,13 +422,13 @@ fetch_installer() {
         return $?
     fi
 
-    # 2) archive.org fallback (requires a specific build/version)
+    # 2) archive.org (install-assistant-<major>.x[.beta]); needs a version/build.
     log_warn "Not found in Apple catalogs; trying archive.org..."
-    if [ -z "$specific" ]; then
-        log_error "No specific version given; archive.org lookup needs a build/version"
-        return 1
+    if [ -z "$specific" ] && [ "$CHANNEL" = "release" ]; then
+        # For "latest" we can still pick the newest release from the archive item.
+        log_info "No specific version; selecting latest from archive.org ${version_num}.x"
     fi
-    if resolved=$(resolve_archive_url "$specific"); then
+    if resolved=$(resolve_archive_url "$version_num" "$specific"); then
         osv=$(echo "$resolved" | cut -d'|' -f2)
         bld=$(echo "$resolved" | cut -d'|' -f3)
         url=$(echo "$resolved" | cut -d'|' -f4)
@@ -353,8 +441,8 @@ fetch_installer() {
         return $?
     fi
 
-    log_error "Could not resolve '$specific' from Apple or archive.org"
-    log_info "Apple only serves recent builds; archive.org covers ~late-2024 onward"
+    log_error "Could not resolve '$specific' from direct URL, Apple, or archive.org"
+    log_info "archive.org items: install-assistant-<major>.x[.beta] (major 14/15/26/27)"
     return 1
 }
 
@@ -376,9 +464,15 @@ create_iso_modern() {
     log_info "Running createinstallmedia..."
     bash -c "$cmd"
     sync && sleep 5
-    local exact_version_number
+    local exact_version_number exact_build
     exact_version_number=$(defaults read "/Volumes/$INSTALLER_APP_NAME/System/Library/CoreServices/SystemVersion" ProductVersion)
-    FINAL_OUTPUT_PATH="${output_file%.iso}_$exact_version_number.iso"
+    exact_build=$(defaults read "/Volumes/$INSTALLER_APP_NAME/System/Library/CoreServices/SystemVersion" ProductBuildVersion)
+    DETECTED_BUILD="$exact_build"
+    if [ -n "$exact_build" ]; then
+        FINAL_OUTPUT_PATH="${output_file%.*}_${exact_version_number}_${exact_build}.iso"
+    else
+        FINAL_OUTPUT_PATH="${output_file%.*}_${exact_version_number}.iso"
+    fi
     if [ "$version_num" == "10.12" ]; then
         sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "$installer_path/Contents/Info.plist"
         sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "/Volumes/Install macOS Sierra/Install macOS Sierra.app/Contents/Info.plist"
@@ -433,9 +527,15 @@ create_dmg_modern() {
         fi
         [ $attempt -lt $RETRIES_COUNT ] && { log_warn "Resize failed, retrying..."; sync && sleep 5; }
     done
-    local exact_version_number
+    local exact_version_number exact_build
     exact_version_number=$(defaults read "/Volumes/$INSTALLER_APP_NAME/System/Library/CoreServices/SystemVersion" ProductVersion)
-    FINAL_OUTPUT_PATH="${output_file%.dmg}_$exact_version_number.dmg.img"
+    exact_build=$(defaults read "/Volumes/$INSTALLER_APP_NAME/System/Library/CoreServices/SystemVersion" ProductBuildVersion)
+    DETECTED_BUILD="$exact_build"
+    if [ -n "$exact_build" ]; then
+        FINAL_OUTPUT_PATH="${output_file%.*}_${exact_version_number}_${exact_build}.dmg.img"
+    else
+        FINAL_OUTPUT_PATH="${output_file%.*}_${exact_version_number}.dmg.img"
+    fi
     detach_disk "$DISK_ID" && DISK_ID=""
     log_info "Final optimization..."
     sudo hdiutil resize -size min "$WORK_DIR/installer.dmg"
@@ -540,19 +640,26 @@ main() {
 if [ "$1" == "--help" ] || [ "$1" == "-h" ]; then
     cat << 'EOF'
 Usage:
-  mkmaciso-archive [VERSION] [FORMAT] [OUTPUT_PATH] [CHANNEL] [SPECIFIC]
+  mkmaciso-archive [VERSION] [FORMAT] [OUTPUT_PATH] [CHANNEL] [SPECIFIC] [PKG_URL]
 
 Parameters:
   VERSION   macOS version number or codename (26, Tahoe, 15, Sequoia, ...)
   FORMAT    iso or dmg (default: iso)
   OUTPUT    output file path (default: ./macOS_<version>.<format>)
   CHANNEL   release (default) | beta | seed
-  SPECIFIC  exact version (26.5.2) or build (25A5279m); empty = latest.
-            If Apple no longer serves it, archive.org is tried automatically.
+  SPECIFIC  exact version (26.5.2, 26.0B1) or build (25A5279m); empty = latest.
+  PKG_URL   direct InstallAssistant.pkg URL (skips lookup; auto-validated).
+
+Data sources (in order): PKG_URL -> Apple catalog -> archive.org
+  archive.org items: install-assistant-<major>.x (release) and .x.beta (beta),
+  covering major 14 / 15 / 26 / 27.
+
+Output name: <version>_<build>.<ext>  e.g. 26.0_25A5279m.dmg.img
 
 Examples:
-  mkmaciso-archive 15 iso "" release 24B91     # Sequoia 15.1.1 from archive.org
-  mkmaciso-archive 26 dmg                        # latest Tahoe from Apple
+  mkmaciso-archive 26 dmg "" beta 25A5279m        # Tahoe beta 1 via archive.org
+  mkmaciso-archive 15 iso "" release 24B91        # Sequoia 15.1.1 via archive.org
+  mkmaciso-archive 26 dmg "" release "" "<url>"   # direct pkg URL
 EOF
     exit 0
 fi
