@@ -1,0 +1,77 @@
+name: Build macOS ISO/DMG (Apple + archive.org)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "macOS version (number or codename: 26, Tahoe, 15, Sequoia, ...)"
+        required: true
+        type: string
+      build:
+        description: "Specific build/version (e.g. 24B91, 25A5279m, 26.5.2). Empty = latest in channel."
+        required: false
+        type: string
+        default: ''
+      channel:
+        description: "Apple channel: release (stable) | beta | seed."
+        required: false
+        type: choice
+        default: 'release'
+        options:
+          - 'release'
+          - 'beta'
+          - 'seed'
+      format:
+        description: "iso = virtual machines, dmg = flash to USB."
+        required: false
+        type: choice
+        default: 'iso'
+        options:
+          - 'iso'
+          - 'dmg'
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show inputs
+        run: |
+          echo "version=${{ inputs.version }}"
+          echo "build=${{ inputs.build }}"
+          echo "channel=${{ inputs.channel }}"
+          echo "format=${{ inputs.format }}"
+
+      - name: Preflight - check archive.org for the build (non-fatal)
+        run: |
+          B="${{ inputs.build }}"
+          if [ -z "$B" ]; then echo "no specific build; will use Apple latest"; exit 0; fi
+          for suf in InstallAssistant; do
+            id="macOS-${B}-${suf}"
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 25 "https://archive.org/metadata/$id")
+            echo "archive.org $id -> HTTP $code"
+          done
+          echo "Apple catalog is tried first; archive.org is the fallback."
+
+      - name: Build image
+        id: build
+        run: |
+          chmod +x ./mkmaciso-archive
+          ./mkmaciso-archive "${{ inputs.version }}" "${{ inputs.format }}" "" "${{ inputs.channel }}" "${{ inputs.build }}"
+          # surface the produced filename
+          if [ "${{ inputs.format }}" == "iso" ]; then
+            echo "image_name=$(basename *.iso)" >> "$GITHUB_OUTPUT"
+          else
+            echo "image_name=$(basename *.dmg.img)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          path: ${{ steps.build.outputs.image_name }}
+          compression-level: 0
+          retention-days: 15
+          archive: false

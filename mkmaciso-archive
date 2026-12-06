@@ -1,0 +1,504 @@
+#!/usr/bin/env bash
+# mkmaciso-archive – build macOS installer ISO/DMG from Apple or archive.org
+#
+# Data source priority:
+#   1. Apple sucatalog (swcdn) – current in-serving releases/betas.
+#   2. archive.org – fallback for builds Apple has removed but the community
+#      archived (khronokernel/macOS-Actions-Sync, identifiers macOS-<BUILD>-...).
+#
+# The conversion half (Install macOS.app -> createinstallmedia -> ISO/DMG) is
+# derived from LongQT-sea/mkmaciso (GPLv3), used under the same license.
+#
+# Usage: mkmaciso-archive [VERSION] [FORMAT] [OUTPUT_PATH] [CHANNEL] [SPECIFIC]
+#   VERSION   number or codename (26, Tahoe, 15, Sequoia, ...)
+#   FORMAT    iso | dmg (default iso)
+#   CHANNEL   release (default) | beta | seed
+#   SPECIFIC  exact version (26.5.2) or build (25A5279m); empty = latest
+
+set -e
+
+# ---- config ---------------------------------------------------------------
+CATALOG_MAJOR="26"
+CATALOG_TAIL="15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard"
+CATALOG_BASE="https://swscan.apple.com/content/catalogs/others"
+ARCHIVE_BASE="https://archive.org/metadata"
+ARCHIVE_DL="https://archive.org/download"
+
+VERSION="${1:-}"
+IMAGE_FORMAT="${2:-}"
+OUTPUT_PATH="${3:-}"
+CHANNEL="${4:-release}"
+SPECIFIC_VERSION="${5:-}"
+RETRIES_COUNT=10
+FINAL_OUTPUT_PATH=""
+DISK_ID=""
+WORK_DIR=""
+
+CPU_ARCH=$(uname -m)
+KERNEL_VERSION=$(uname -r | cut -d'.' -f1)
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+
+[ "$(uname -s)" != "Darwin" ] && echo -e "${RED}Error: macOS only${NC}" && exit 1
+if [ "$KERNEL_VERSION" -lt 13 ]; then
+  echo -e "${RED}Unsupported macOS version. Requires Mavericks (10.9) or newer${NC}"
+  exit 1
+fi
+
+log_info()  { echo -e "${GREEN}$(date +'%H:%M:%S') [INFO]${NC} $1"; }
+log_warn()  { echo -e "${YELLOW}$(date +'%H:%M:%S') [WARN]${NC} $1"; }
+log_error() { echo -e "${RED}$(date +'%H:%M:%S') [ERROR]${NC} $1"; }
+
+check_sudo_access() {
+    if ! sudo -v; then
+        log_error "This script requires administrator privileges"
+        exit 1
+    fi
+    while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
+}
+
+check_disk_space() {
+    local required_gb=40 threshold_gb=15 available
+    available=$(df -g . | awk 'NR==2 {print $4}')
+    if [ "$available" -lt "$threshold_gb" ]; then
+        log_error "CRITICAL: Only ${available} GB available (${required_gb} GB recommended)"
+        exit 1
+    elif [ "$available" -lt "$required_gb" ]; then
+        log_warn "Low disk space: ${available} GB available, ${required_gb} GB recommended"
+    fi
+}
+
+detach_disk() {
+    local disk="$1"
+    [ -z "$disk" ] && return 0
+    for attempt in $(seq 1 "$RETRIES_COUNT"); do
+        log_info "Detach attempt $attempt of $RETRIES_COUNT..."
+        if sync && sleep 5 && hdiutil detach -quiet "$disk" || hdiutil detach -quiet "$disk" -force; then
+            log_info "Disk detached successfully"
+            return 0
+        fi
+        [ "$attempt" -lt "$RETRIES_COUNT" ] && log_warn "Detach failed, retrying..."
+    done
+    log_error "Failed to detach $disk after $RETRIES_COUNT attempts"
+    return 1
+}
+
+cleanup() {
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && [ "$WORK_DIR" != "/" ] && [ "$WORK_DIR" != "$HOME" ]; then
+        for mnt in "$WORK_DIR"/*_mnt; do
+            [ -d "$mnt" ] && detach_disk "$mnt" 2>/dev/null || true
+        done
+        [ -n "${DISK_ID:-}" ] && detach_disk "$DISK_ID"
+        log_info "Cleaning up temporary files..."
+        sudo rm -rf "$WORK_DIR"
+    fi
+}
+trap cleanup EXIT
+
+# ---- version mapping (from mkmaciso) --------------------------------------
+get_version_number() {
+    case "$1" in
+        "lion") echo "10.7";; "mountainlion") echo "10.8";; "mavericks") echo "10.9";;
+        "yosemite") echo "10.10";; "elcapitan") echo "10.11";; "sierra") echo "10.12";;
+        "highsierra") echo "10.13";; "mojave") echo "10.14";; "catalina") echo "10.15";;
+        "bigsur") echo "11";; "monterey") echo "12";; "ventura") echo "13";;
+        "sonoma") echo "14";; "sequoia") echo "15";; "tahoe") echo "26";;
+        *) echo "";;
+    esac
+}
+
+get_codename() {
+    case "$1" in
+        "10.7") echo "Lion";; "10.8") echo "Mountain_Lion";; "10.9") echo "Mavericks";;
+        "10.10") echo "Yosemite";; "10.11") echo "El_Capitan";; "10.12") echo "Sierra";;
+        "10.13") echo "High_Sierra";; "10.14") echo "Mojave";; "10.15") echo "Catalina";;
+        "11") echo "Big_Sur";; "12") echo "Monterey";; "13") echo "Ventura";;
+        "14") echo "Sonoma";; "15") echo "Sequoia";; "26") echo "Tahoe";;
+        *) echo "";;
+    esac
+}
+
+get_installer_app_name() {
+    case "$1" in
+        "10.7") echo "Install Mac OS X Lion";; "10.8") echo "Install OS X Mountain Lion";;
+        "10.9") echo "Install OS X Mavericks";; "10.10") echo "Install OS X Yosemite";;
+        "10.11") echo "Install OS X El Capitan";; "10.12") echo "Install macOS Sierra";;
+        "10.13") echo "Install macOS High Sierra";; "10.14") echo "Install macOS Mojave";;
+        "10.15") echo "Install macOS Catalina";; "11") echo "Install macOS Big Sur";;
+        "12") echo "Install macOS Monterey";; "13") echo "Install macOS Ventura";;
+        "14") echo "Install macOS Sonoma";; "15") echo "Install macOS Sequoia";;
+        "26") echo "Install macOS Tahoe";; *) echo "";;
+    esac
+}
+# ---- data source 1: Apple sucatalog ---------------------------------------
+catalog_url() {
+    case "$1" in
+        beta) echo "$CATALOG_BASE/index-${CATALOG_MAJOR}beta-${CATALOG_MAJOR}-${CATALOG_TAIL}.merged-1.sucatalog.gz";;
+        seed) echo "$CATALOG_BASE/index-${CATALOG_MAJOR}seed-${CATALOG_MAJOR}-${CATALOG_TAIL}.merged-1.sucatalog.gz";;
+        *)    echo "$CATALOG_BASE/index-${CATALOG_MAJOR}-${CATALOG_TAIL}.merged-1.sucatalog";;
+    esac
+}
+
+download_catalog() {
+    local url="$1"
+    if [ "${url##*.}" = "gz" ]; then
+        curl -fsSL --retry 3 --max-time 180 "$url" -o "$WORK_DIR/catalog.plist.gz" || return 1
+        gunzip -c "$WORK_DIR/catalog.plist.gz" > "$WORK_DIR/catalog.plist" || return 1
+        rm -f "$WORK_DIR/catalog.plist.gz"
+    else
+        curl -fsSL --retry 3 --max-time 180 "$url" -o "$WORK_DIR/catalog.plist" || return 1
+    fi
+}
+
+version_gt() {
+    local a b
+    a=$(echo "$1" | awk -F. '{printf "%03d%03d%03d\n", $1, $2, $3}')
+    b=$(echo "$2" | awk -F. '{printf "%03d%03d%03d\n", $1, $2, $3}')
+    [ "$a" -gt "$b" ] 2>/dev/null
+}
+
+# Echoes "FOUND|<osv>|<build>|<url>" or returns 1.
+resolve_installer_url() {
+    local catalog="$1" specific="$2"
+    local urls url info osv bld best_url="" best_osv="" best_bld="" specific_is_build=0
+    case "$specific" in *[!0-9.]*) specific_is_build=1;; esac
+    urls=$(grep -oE 'https://[^< ]+/InstallAssistant\.pkg' "$catalog" | sort -u)
+    [ -z "$urls" ] && { log_error "No InstallAssistant.pkg entries in catalog"; return 1; }
+    while IFS= read -r url; do
+        [ -z "$url" ] && continue
+        local base seg pid
+        base="${url%/InstallAssistant.pkg}"
+        info="$base/Info.plist"; osv=""; bld=""
+        if curl -fsSL --connect-timeout 5 --max-time 12 "$info" -o "$WORK_DIR/info.plist" 2>/dev/null; then
+            osv=$(grep -A1 '<key>OSVersion</key>' "$WORK_DIR/info.plist" | grep '<string>' | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
+            bld=$(grep -A1 '<key>Build</key>' "$WORK_DIR/info.plist" | grep '<string>' | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
+        fi
+        if [ -z "$osv" ]; then
+            seg=$(echo "$base" | grep -oE '[0-9]+-[0-9]+-A_[A-Z0-9]+'); pid="${seg%%-A_*}"
+            if [ -n "$pid" ] && curl -fsSL --connect-timeout 5 --max-time 12 "$base/$pid.English.dist" -o "$WORK_DIR/inst.dist" 2>/dev/null; then
+                osv=$(grep -A1 '<key>VERSION</key>' "$WORK_DIR/inst.dist" | grep '<string>' | sed -e 's/.*<string>//' -e 's/<\/string>.*//' | head -1)
+                bld=$(grep -A1 '<key>BUILD</key>' "$WORK_DIR/inst.dist" | grep '<string>' | sed -e 's/.*<string>//' -e 's/<\/string>.*//' | head -1)
+            fi
+        fi
+        if [ -z "$osv" ]; then
+            local pkm pkmver
+            pkm="$base/InstallAssistant.pkm"
+            pkmver=$(curl -fsSL --connect-timeout 5 --max-time 12 "$pkm" 2>/dev/null | sed -n 's/.* version="\([^"]*\)".*/\1/p' | head -1)
+            osv="$pkmver"
+        fi
+        [ -z "$osv" ] && continue
+        if [ -n "$specific" ]; then
+            if [ "$specific_is_build" = "1" ]; then
+                if [ -n "$bld" ] && [ "$(echo "$bld" | tr '[:upper:]' '[:lower:]')" = "$(echo "$specific" | tr '[:upper:]' '[:lower:]')" ]; then
+                    best_url="$url"; best_osv="$osv"; best_bld="$bld"; break
+                fi
+            else
+                [ "$osv" = "$specific" ] && { best_url="$url"; best_osv="$osv"; best_bld="$bld"; break; }
+            fi
+        else
+            if [ -z "$best_osv" ] || version_gt "$osv" "$best_osv"; then
+                best_url="$url"; best_osv="$osv"; best_bld="$bld"
+            fi
+        fi
+    done <<EOF
+$urls
+EOF
+    [ -z "$best_url" ] && return 1
+    echo "FOUND|$best_osv|$best_bld|$best_url"
+    return 0
+}
+
+# ---- data source 2: archive.org fallback ----------------------------------
+# Echoes "FOUND|<osv>|<build>|<url>|<title>" or returns 1.
+# identifier scheme: macOS-<BUILD>-InstallAssistant (also -Recovery, etc.)
+resolve_archive_url() {
+    local specific="$1"
+    [ -z "$specific" ] && return 1
+    local id url meta title size
+    for suffix in InstallAssistant Recovery; do
+        id="macOS-${specific}-${suffix}"
+        url="$ARCHIVE_DL/$id/InstallAssistant.pkg"
+        # On Recovery items the pkg may be absent; only accept InstallAssistant.
+        [ "$suffix" = "Recovery" ] && continue
+        meta=$(curl -fsSL --connect-timeout 8 --max-time 25 "$ARCHIVE_BASE/$id" 2>/dev/null) || continue
+        [ -z "$meta" ] && continue
+        title=$(echo "$meta" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p' | head -1)
+        # Confirm an InstallAssistant.pkg file actually exists in the item.
+        if echo "$meta" | grep -q '"name":"InstallAssistant.pkg"'; then
+            local osv
+            osv=$(echo "$title" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)
+            echo "FOUND|${osv}|${specific}|${url}|${title}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---- install pkg -> /Applications -----------------------------------------
+install_pkg() {
+    local pkg="$1" version_num="$2"
+    log_info "Installing installer app to /Applications..."
+    sudo installer -pkg "$pkg" -target / || return 1
+    local expected="/Applications/$(get_installer_app_name "$version_num").app"
+    if [ ! -d "$expected" ]; then
+        log_warn "Expected $expected not found; locating installed app..."
+        local found
+        found=$(ls -d /Applications/Install\ macOS*.app 2>/dev/null | head -1)
+        [ -n "$found" ] && log_info "Found installer app: $found"
+    fi
+    [ -d "$expected" ] || return 1
+    return 0
+}
+
+# Resolve + download + install. Tries Apple first, then archive.org.
+fetch_installer() {
+    local version_num="$1" channel="$2" specific="$3"
+    local resolved="" result osv bld url title try_channel candidates tc
+
+    # 1) Apple catalogs
+    if [ -n "$specific" ]; then
+        candidates="$channel"
+        [ "$channel" != "beta" ]    && candidates="$candidates beta"
+        [ "$channel" != "seed" ]    && candidates="$candidates seed"
+        [ "$channel" != "release" ] && candidates="$candidates release"
+        for tc in $candidates; do
+            download_catalog "$(catalog_url "$tc")" || continue
+            if resolved=$(resolve_installer_url "$WORK_DIR/catalog.plist" "$specific"); then
+                channel="$tc"; break
+            fi
+            resolved=""
+        done
+    else
+        download_catalog "$(catalog_url "$channel")" || resolved=""
+        [ -z "$resolved" ] && resolved=$(resolve_installer_url "$WORK_DIR/catalog.plist" "$specific" 2>/dev/null) || resolved=""
+    fi
+
+    if [ -n "$resolved" ]; then
+        osv=$(echo "$resolved" | cut -d'|' -f2)
+        bld=$(echo "$resolved" | cut -d'|' -f3)
+        url=$(echo "$resolved" | cut -d'|' -f4)
+        log_info "Resolved from Apple: macOS ${osv} (build ${bld:-unknown})"
+        log_info "Downloading InstallAssistant.pkg from Apple..."
+        curl --retry 5 --retry-delay 5 -C - --max-time 5400 --connect-timeout 15 \
+            --progress-bar -L "$url" -o "$WORK_DIR/InstallAssistant.pkg"
+        install_pkg "$WORK_DIR/InstallAssistant.pkg" "$version_num"
+        return $?
+    fi
+
+    # 2) archive.org fallback (requires a specific build/version)
+    log_warn "Not found in Apple catalogs; trying archive.org..."
+    if [ -z "$specific" ]; then
+        log_error "No specific version given; archive.org lookup needs a build/version"
+        return 1
+    fi
+    if resolved=$(resolve_archive_url "$specific"); then
+        osv=$(echo "$resolved" | cut -d'|' -f2)
+        bld=$(echo "$resolved" | cut -d'|' -f3)
+        url=$(echo "$resolved" | cut -d'|' -f4)
+        title=$(echo "$resolved" | cut -d'|' -f5)
+        log_info "Resolved from archive.org: ${title}"
+        log_info "Downloading InstallAssistant.pkg from archive.org (14+ GB, resumable)..."
+        curl --retry 5 --retry-delay 5 -C - --max-time 7200 --connect-timeout 15 \
+            --progress-bar -L "$url" -o "$WORK_DIR/InstallAssistant.pkg"
+        install_pkg "$WORK_DIR/InstallAssistant.pkg" "$version_num"
+        return $?
+    fi
+
+    log_error "Could not resolve '$specific' from Apple or archive.org"
+    log_info "Apple only serves recent builds; archive.org covers ~late-2024 onward"
+    return 1
+}
+
+# ---- conversion (from mkmaciso, 10.12+ path only) -------------------------
+create_iso_modern() {
+    local installer_path="$1" output_file="$2" version_num="$3"
+    if [[ "$CPU_ARCH" == "arm64" && "$version_num" == "10.12" ]]; then
+        log_error "Sierra on Apple silicon is not supported by this tool"; return 1
+    fi
+    log_info "Creating macOS $(get_codename "$version_num") ISO image..."
+    echo ""
+    hdiutil create -quiet -size 20g -volname "$(get_codename "$version_num")_iso" -fs HFS+ -type SPARSE -attach "$WORK_DIR/installer.sparseimage"
+    DISK_ID=$(diskutil list | grep $(get_codename "$version_num")_iso | head -1 | awk '{print $NF}' | sed 's/s[0-9]*$//')
+    local cmd="sudo '$installer_path/Contents/Resources/createinstallmedia' --volume /Volumes/$(get_codename "$version_num")_iso --nointeraction"
+    if [ "$version_num" == "10.12" ]; then
+        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.03'" "$installer_path/Contents/Info.plist"
+        cmd="$cmd --applicationpath \"$installer_path\""
+    fi
+    log_info "Running createinstallmedia..."
+    bash -c "$cmd"
+    sync && sleep 5
+    local exact_version_number
+    exact_version_number=$(defaults read "/Volumes/$(get_installer_app_name "$version_num")/System/Library/CoreServices/SystemVersion" ProductVersion)
+    FINAL_OUTPUT_PATH="${output_file%.iso}_$exact_version_number.iso"
+    if [ "$version_num" == "10.12" ]; then
+        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "$installer_path/Contents/Info.plist"
+        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "/Volumes/Install macOS Sierra/Install macOS Sierra.app/Contents/Info.plist"
+    fi
+    detach_disk "$DISK_ID" && DISK_ID=""
+    log_info "Converting to ISO format..."
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" hdiutil makehybrid -quiet -ov -hfs -udf "$WORK_DIR/installer.sparseimage" -o "$FINAL_OUTPUT_PATH"
+}
+
+create_dmg_modern() {
+    local installer_path="$1" output_file="$2" version_num="$3"
+    if [[ "$CPU_ARCH" == "arm64" && "$version_num" =~ ^10\.1[012]$ ]]; then
+        log_error "This macOS version on Apple silicon is not supported by this tool"; return 1
+    fi
+    log_info "Creating macOS $(get_codename "$version_num") DMG image..."
+    echo ""
+    local dmg_size
+    case "$version_num" in
+        10.10|10.11|10.12|10.13|10.14) dmg_size="7g";;
+        10.15) dmg_size="9g";;
+        11|12|13) dmg_size="15g";;
+        14|15) dmg_size="18g";;
+        *) dmg_size="20g";;
+    esac
+    hdiutil create -quiet -size $dmg_size -volname "$(get_codename "$version_num")_dmg" -fs HFS+ -type UDIF -attach "$WORK_DIR/installer.dmg"
+    DISK_ID=$(diskutil list | grep $(get_codename "$version_num")_dmg | head -1 | awk '{print $NF}' | sed 's/s[0-9]*$//')
+    local cmd="sudo '$installer_path/Contents/Resources/createinstallmedia' --volume /Volumes/$(get_codename "$version_num")_dmg --nointeraction"
+    case "$version_num" in
+        10.10|10.11) cmd="$cmd --applicationpath \"$installer_path\"";;
+        10.12)
+            SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.03'" "$installer_path/Contents/Info.plist"
+            cmd="$cmd --applicationpath \"$installer_path\"";;
+    esac
+    log_info "Running createinstallmedia..."
+    bash -c "$cmd"
+    sync && sleep 5
+    if [ "$version_num" == "10.12" ]; then
+        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "$installer_path/Contents/Info.plist"
+        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "/Volumes/Install macOS Sierra/Install macOS Sierra.app/Contents/Info.plist"
+    fi
+    log_info "Starting DMG file size optimization..."
+    local MIN_SIZE
+    MIN_SIZE=$(diskutil resizeVolume ${DISK_ID}s2 limits | grep "Minimum (constrained by file usage)" | sed 's/.*(\([0-9]*\) Bytes)/\1/')
+    case "$version_num" in 10.10|10.11) MIN_SIZE=$((MIN_SIZE + 52428800));; esac
+    log_info "Shrinking macOS installer partition to minimum..."
+    diskutil resizeVolume ${DISK_ID}s2 "${MIN_SIZE}B" free free 0 >/dev/null 2>&1
+    log_info "Expanding back to consolidate data ..."
+    for attempt in $(seq 1 $RETRIES_COUNT); do
+        log_info "Resize attempt $attempt of $RETRIES_COUNT..."
+        if diskutil resizeVolume ${DISK_ID}s2 0 >/dev/null 2>&1; then
+            log_info "Partition resized successfully"; break
+        fi
+        [ $attempt -lt $RETRIES_COUNT ] && { log_warn "Resize failed, retrying..."; sync && sleep 5; }
+    done
+    local exact_version_number
+    exact_version_number=$(defaults read "/Volumes/$(get_installer_app_name "$version_num")/System/Library/CoreServices/SystemVersion" ProductVersion)
+    FINAL_OUTPUT_PATH="${output_file%.dmg}_$exact_version_number.dmg.img"
+    detach_disk "$DISK_ID" && DISK_ID=""
+    log_info "Final optimization..."
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" hdiutil resize -size min "$WORK_DIR/installer.dmg"
+    mv -f "$WORK_DIR/installer.dmg" "$FINAL_OUTPUT_PATH"
+}
+
+# ---- main -----------------------------------------------------------------
+main() {
+    echo -e "${BOLD}${CYAN}"
+    echo "╔══════════════════════════════════════════════════════════════════════════════╗"
+    echo "║   mkmaciso-archive – macOS ISO/DMG from Apple or archive.org (build exact)    ║"
+    echo "╚══════════════════════════════════════════════════════════════════════════════╝"
+    echo -e "${NC}"
+
+    check_disk_space
+    check_sudo_access
+
+    IMAGE_FORMAT=$(echo "$IMAGE_FORMAT" | tr '[:upper:]' '[:lower:]')
+    if [[ -z "$IMAGE_FORMAT" ]]; then IMAGE_FORMAT="iso"
+    elif [[ "$IMAGE_FORMAT" != "iso" && "$IMAGE_FORMAT" != "dmg" ]]; then
+        log_warn "Invalid image format '$IMAGE_FORMAT'; falling back to dmg"; IMAGE_FORMAT="dmg"
+    fi
+
+    CHANNEL=$(echo "$CHANNEL" | tr '[:upper:]' '[:lower:]')
+    if [[ -z "$CHANNEL" ]]; then CHANNEL="release"
+    elif [[ "$CHANNEL" != "release" && "$CHANNEL" != "beta" && "$CHANNEL" != "seed" ]]; then
+        log_warn "Invalid channel '$CHANNEL'; falling back to release"; CHANNEL="release"
+    fi
+
+    VERSION=$(echo "$VERSION" | tr '[:upper:]' '[:lower:]' | tr -d '_- ')
+    VERSION_NUM=""
+    if [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then VERSION_NUM="$VERSION"
+    else VERSION_NUM=$(get_version_number "$VERSION"); fi
+    VERSION_NAME=$(get_codename "$VERSION_NUM")
+    if [ -z "$VERSION_NAME" ]; then
+        log_info "Run with -h for usage"; exit 1
+    fi
+
+    if [ -z "$OUTPUT_PATH" ]; then
+        OUTPUT_PATH="$(pwd)/macOS_${VERSION_NAME}.${IMAGE_FORMAT}"
+    else
+        if [[ "$OUTPUT_PATH" != *.$IMAGE_FORMAT ]]; then OUTPUT_PATH="${OUTPUT_PATH%.*}.$IMAGE_FORMAT"; fi
+        if [[ "$OUTPUT_PATH" != /* ]]; then
+            OUTPUT_PATH="$(cd "$(dirname "$OUTPUT_PATH")" && pwd)/$(basename "$OUTPUT_PATH")"
+        fi
+    fi
+    log_info "Output path:${GREEN} $OUTPUT_PATH ${NC}"
+    echo ""
+
+    WORK_DIR=$(mktemp -d -t mkmaciso-archive)
+    log_info "Working directory:${CYAN} $WORK_DIR ${NC}"
+    echo ""
+
+    INSTALLER_PATH="/Applications/$(get_installer_app_name "$VERSION_NUM").app"
+    if [ -d "$INSTALLER_PATH" ]; then
+        log_info "Found existing installer at:${CYAN} $INSTALLER_PATH ${NC}"
+        echo ""
+    else
+        log_info "Installer not found, fetching..."
+        if [[ "$VERSION_NUM" =~ ^10\.(7|8|9|10|11)$ ]]; then
+            log_error "macOS 10.7-10.11 are not available via archive.org; use upstream mkmaciso"
+            exit 1
+        fi
+        fetch_installer "$VERSION_NUM" "$CHANNEL" "$SPECIFIC_VERSION" || exit 1
+        [ -d "$INSTALLER_PATH" ] || { log_error "Failed to install macOS installer app"; exit 1; }
+    fi
+
+    VOLUME_NAME=$(get_installer_app_name "$VERSION_NUM")
+    if [ "$IMAGE_FORMAT" == "iso" ]; then
+        create_iso_modern "$INSTALLER_PATH" "$OUTPUT_PATH" "$VERSION_NUM"
+    else
+        create_dmg_modern "$INSTALLER_PATH" "$OUTPUT_PATH" "$VERSION_NUM"
+    fi
+
+    if [ -f "$FINAL_OUTPUT_PATH" ]; then
+        local FILE_SIZE_BYTES FILE_SIZE_GB MIN_SIZE=4294967296
+        FILE_SIZE_BYTES=$(stat -f%z "$FINAL_OUTPUT_PATH")
+        FILE_SIZE_GB=$(du -h "$FINAL_OUTPUT_PATH" | cut -f1)
+        if [ "$FILE_SIZE_BYTES" -lt "$MIN_SIZE" ]; then
+            log_error "Final image is smaller than 4GB (likely corrupted)"
+            rm -f "$FINAL_OUTPUT_PATH"; exit 1
+        fi
+        echo ""
+        log_info "Successfully created installer image!"
+        log_info "File: $FINAL_OUTPUT_PATH"
+        log_info "Size: $FILE_SIZE_GB"
+        echo ""
+    else
+        log_error "Failed to create macOS_${VERSION_NAME}.${IMAGE_FORMAT} image"
+        exit 1
+    fi
+}
+
+if [ "$1" == "--help" ] || [ "$1" == "-h" ]; then
+    cat << 'EOF'
+Usage:
+  mkmaciso-archive [VERSION] [FORMAT] [OUTPUT_PATH] [CHANNEL] [SPECIFIC]
+
+Parameters:
+  VERSION   macOS version number or codename (26, Tahoe, 15, Sequoia, ...)
+  FORMAT    iso or dmg (default: iso)
+  OUTPUT    output file path (default: ./macOS_<version>.<format>)
+  CHANNEL   release (default) | beta | seed
+  SPECIFIC  exact version (26.5.2) or build (25A5279m); empty = latest.
+            If Apple no longer serves it, archive.org is tried automatically.
+
+Examples:
+  mkmaciso-archive 15 iso "" release 24B91     # Sequoia 15.1.1 from archive.org
+  mkmaciso-archive 26 dmg                        # latest Tahoe from Apple
+EOF
+    exit 0
+fi
+
+main
