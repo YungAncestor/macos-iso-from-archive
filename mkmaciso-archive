@@ -37,6 +37,12 @@ WORK_DIR=""
 CPU_ARCH=$(uname -m)
 KERNEL_VERSION=$(uname -r | cut -d'.' -f1)
 
+# Actual installed installer app name (basename without .app). Beta/seed builds
+# install as e.g. "Install macOS Sequoia Beta" or "Install macOS 15 Beta", so we
+# detect the real name after install and use it everywhere instead of the
+# hard-coded get_installer_app_name (which has no Beta suffix).
+INSTALLER_APP_NAME=""
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
@@ -236,19 +242,61 @@ resolve_archive_url() {
 }
 
 # ---- install pkg -> /Applications -----------------------------------------
+# Detect the actual installed installer app name. Beta/seed builds carry a
+# " Beta"/" Seed" suffix (and older ones use the marketing number, e.g.
+# "Install macOS 15 Beta"), so match any "Install macOS*.app" / "Install OS X*.app"
+# and prefer one whose version matches the requested codename/number.
+detect_installer_app_name() {
+    local version_num="$1" codename expected found
+    codename=$(get_codename "$version_num")
+    expected=$(get_installer_app_name "$version_num")
+
+    # Exact (release) name first.
+    if [ -d "/Applications/$expected.app" ]; then
+        echo "$expected"
+        return 0
+    fi
+
+    # Otherwise scan all installer apps and pick the best match.
+    found=""
+    local app base
+    for app in /Applications/Install\ macOS*.app /Applications/Install\ OS\ X*.app; do
+        [ -d "$app" ] || continue
+        base=$(basename "$app" .app)
+        # Prefer an app whose name contains the codename (e.g. Sequoia) or the
+        # marketing number (e.g. "15" in "Install macOS 15 Beta").
+        if [ -n "$codename" ] && echo "$base" | grep -qi "$codename"; then
+            found="$base"
+            break
+        fi
+        if [ -n "$version_num" ] && echo "$base" | grep -qE "(^|[^0-9])${version_num}([^0-9]|$)"; then
+            found="$base"
+            break
+        fi
+        # Fallback: first installer app seen.
+        [ -z "$found" ] && found="$base"
+    done
+
+    if [ -n "$found" ]; then
+        echo "$found"
+        return 0
+    fi
+    return 1
+}
+
 install_pkg() {
     local pkg="$1" version_num="$2"
     log_info "Installing installer app to /Applications..."
     sudo installer -pkg "$pkg" -target / || return 1
-    local expected="/Applications/$(get_installer_app_name "$version_num").app"
-    if [ ! -d "$expected" ]; then
-        log_warn "Expected $expected not found; locating installed app..."
-        local found
-        found=$(ls -d /Applications/Install\ macOS*.app 2>/dev/null | head -1)
-        [ -n "$found" ] && log_info "Found installer app: $found"
+
+    # Auto-detect the real app name (handles Beta/Seed suffixes).
+    if INSTALLER_APP_NAME=$(detect_installer_app_name "$version_num"); then
+        log_info "Installed installer app: $INSTALLER_APP_NAME"
+        return 0
     fi
-    [ -d "$expected" ] || return 1
-    return 0
+
+    log_error "Installed package but no 'Install macOS*.app' found in /Applications"
+    return 1
 }
 
 # Resolve + download + install. Tries Apple first, then archive.org.
@@ -322,22 +370,22 @@ create_iso_modern() {
     DISK_ID=$(diskutil list | grep $(get_codename "$version_num")_iso | head -1 | awk '{print $NF}' | sed 's/s[0-9]*$//')
     local cmd="sudo '$installer_path/Contents/Resources/createinstallmedia' --volume /Volumes/$(get_codename "$version_num")_iso --nointeraction"
     if [ "$version_num" == "10.12" ]; then
-        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.03'" "$installer_path/Contents/Info.plist"
+        sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.03'" "$installer_path/Contents/Info.plist"
         cmd="$cmd --applicationpath \"$installer_path\""
     fi
     log_info "Running createinstallmedia..."
     bash -c "$cmd"
     sync && sleep 5
     local exact_version_number
-    exact_version_number=$(defaults read "/Volumes/$(get_installer_app_name "$version_num")/System/Library/CoreServices/SystemVersion" ProductVersion)
+    exact_version_number=$(defaults read "/Volumes/$INSTALLER_APP_NAME/System/Library/CoreServices/SystemVersion" ProductVersion)
     FINAL_OUTPUT_PATH="${output_file%.iso}_$exact_version_number.iso"
     if [ "$version_num" == "10.12" ]; then
-        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "$installer_path/Contents/Info.plist"
-        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "/Volumes/Install macOS Sierra/Install macOS Sierra.app/Contents/Info.plist"
+        sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "$installer_path/Contents/Info.plist"
+        sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "/Volumes/Install macOS Sierra/Install macOS Sierra.app/Contents/Info.plist"
     fi
     detach_disk "$DISK_ID" && DISK_ID=""
     log_info "Converting to ISO format..."
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" hdiutil makehybrid -quiet -ov -hfs -udf "$WORK_DIR/installer.sparseimage" -o "$FINAL_OUTPUT_PATH"
+    sudo hdiutil makehybrid -quiet -ov -hfs -udf "$WORK_DIR/installer.sparseimage" -o "$FINAL_OUTPUT_PATH"
 }
 
 create_dmg_modern() {
@@ -361,15 +409,15 @@ create_dmg_modern() {
     case "$version_num" in
         10.10|10.11) cmd="$cmd --applicationpath \"$installer_path\"";;
         10.12)
-            SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.03'" "$installer_path/Contents/Info.plist"
+            sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.03'" "$installer_path/Contents/Info.plist"
             cmd="$cmd --applicationpath \"$installer_path\"";;
     esac
     log_info "Running createinstallmedia..."
     bash -c "$cmd"
     sync && sleep 5
     if [ "$version_num" == "10.12" ]; then
-        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "$installer_path/Contents/Info.plist"
-        SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "/Volumes/Install macOS Sierra/Install macOS Sierra.app/Contents/Info.plist"
+        sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "$installer_path/Contents/Info.plist"
+        sudo /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '12.6.06'" "/Volumes/Install macOS Sierra/Install macOS Sierra.app/Contents/Info.plist"
     fi
     log_info "Starting DMG file size optimization..."
     local MIN_SIZE
@@ -386,11 +434,11 @@ create_dmg_modern() {
         [ $attempt -lt $RETRIES_COUNT ] && { log_warn "Resize failed, retrying..."; sync && sleep 5; }
     done
     local exact_version_number
-    exact_version_number=$(defaults read "/Volumes/$(get_installer_app_name "$version_num")/System/Library/CoreServices/SystemVersion" ProductVersion)
+    exact_version_number=$(defaults read "/Volumes/$INSTALLER_APP_NAME/System/Library/CoreServices/SystemVersion" ProductVersion)
     FINAL_OUTPUT_PATH="${output_file%.dmg}_$exact_version_number.dmg.img"
     detach_disk "$DISK_ID" && DISK_ID=""
     log_info "Final optimization..."
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" hdiutil resize -size min "$WORK_DIR/installer.dmg"
+    sudo hdiutil resize -size min "$WORK_DIR/installer.dmg"
     mv -f "$WORK_DIR/installer.dmg" "$FINAL_OUTPUT_PATH"
 }
 
@@ -441,7 +489,13 @@ main() {
     log_info "Working directory:${CYAN} $WORK_DIR ${NC}"
     echo ""
 
-    INSTALLER_PATH="/Applications/$(get_installer_app_name "$VERSION_NUM").app"
+    # Detect the actual installer app name (handles Beta/Seed suffixes) up front
+    # so an already-present app is found too, not just the release name.
+    INSTALLER_APP_NAME=$(detect_installer_app_name "$VERSION_NUM" 2>/dev/null) || INSTALLER_APP_NAME=""
+    if [ -z "$INSTALLER_APP_NAME" ]; then
+        INSTALLER_APP_NAME=$(get_installer_app_name "$VERSION_NUM")
+    fi
+    INSTALLER_PATH="/Applications/$INSTALLER_APP_NAME.app"
     if [ -d "$INSTALLER_PATH" ]; then
         log_info "Found existing installer at:${CYAN} $INSTALLER_PATH ${NC}"
         echo ""
@@ -451,11 +505,13 @@ main() {
             log_error "macOS 10.7-10.11 are not available via archive.org; use upstream mkmaciso"
             exit 1
         fi
+        # fetch_installer sets INSTALLER_APP_NAME to the real installed name.
         fetch_installer "$VERSION_NUM" "$CHANNEL" "$SPECIFIC_VERSION" || exit 1
+        INSTALLER_PATH="/Applications/$INSTALLER_APP_NAME.app"
         [ -d "$INSTALLER_PATH" ] || { log_error "Failed to install macOS installer app"; exit 1; }
     fi
 
-    VOLUME_NAME=$(get_installer_app_name "$VERSION_NUM")
+    VOLUME_NAME="$INSTALLER_APP_NAME"
     if [ "$IMAGE_FORMAT" == "iso" ]; then
         create_iso_modern "$INSTALLER_PATH" "$OUTPUT_PATH" "$VERSION_NUM"
     else
